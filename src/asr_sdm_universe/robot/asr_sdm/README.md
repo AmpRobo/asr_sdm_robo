@@ -133,6 +133,7 @@ ros2 launch asr_sdm gazebo.launch.py use_rviz:=true
 
 ## Known Model Limitations
 
-- The `joint_unit_a_*`, `joint_unit_cross_*`, and `joint_unit_b_*` links currently have no inertial or collision elements.
+- Mass properties are approximations: 1.7 kg per segment (body + 2 screw rotors, split by cylinder volume) and 0.5 kg per joint group (`joint_unit_a` + `joint_unit_cross` + `joint_unit_b`, split 0.105:0.020:0.105). Inertias are those of solid uniform cylinders of each part's size; centres of mass are the original CAD values.
+- The `joint_unit_a_*`, `joint_unit_cross_*`, and `joint_unit_b_*` links have no collision elements.
 - The root link contains an inertial element. The Robot State Publisher KDL parser reports a root-link inertia warning, but this does not prevent the model from being displayed in RViz.
 - The current model does not include `ros2_control`, transmissions, or actuator plugins.

@@ -26,6 +26,9 @@
   <xacro:macro name="snake_segment" params="idx parent:=''">
 
     <!-- 每个节段的主体和两个螺旋转子。 -->
+    <!-- 质量：每节（主体 + 2 个转子）共 1.7 kg，按各自近似圆柱体积分配：
+         主体 r=0.03 h=0.1855 → 1.0150 kg；每个转子 r=0.047 h=0.0255 → 0.3425 kg。
+         惯量：按同尺寸实心均质圆柱计算（Iaxis = m r²/2，Iperp = m(3r²+h²)/12），质心沿用原 CAD 值。 -->
         <link name="screwdrive_segment_${idx}">
             <collision>
               
@@ -35,9 +38,9 @@
               </geometry>
             </collision>
             <inertial>
-              <mass value="0.3426319676894056" />
+              <mass value="1.0150" />
               <origin rpy="0 0 0" xyz="-6.77842e-05 0.000168756 0.0781638" />
-              <inertia ixx="0.0008368145831015" ixy="3.348578885e-07" ixz="1.3959146972e-06" iyy="0.0008365215316531" iyz="4.092756065e-07" izz="0.0001491920058212" />
+              <inertia ixx="3.139040e-03" ixy="0" ixz="0" iyy="3.139040e-03" iyz="0" izz="4.567691e-04" />
             </inertial>
           <visual><origin rpy="0 0 0" xyz="0 0 0" /><geometry><mesh filename="package://asr_sdm/meshes/visual/screwdrive_segment_0.stl" /></geometry><material name="mat_screwdrive_segment_${idx}"><color rgba="0.678431 0.709804 0.741176 1" /></material></visual></link>
         <link name="screw_rotor_left_${idx}">
@@ -49,9 +52,9 @@
               </geometry>
             </collision>
             <inertial>
-              <mass value="0.0329179650724561" />
+              <mass value="0.3425" />
               <origin rpy="-2.98023224e-08 0 0" xyz="0.0 0.0 0.0" />
-              <inertia ixx="1.94327521911e-05" ixy="8.165e-13" ixz="-2.5e-15" iyy="1.94376384386e-05" iyz="-1.817e-13" izz="3.56879993201e-05" />
+              <inertia ixx="2.076920e-04" ixy="0" ixz="0" iyy="2.076920e-04" iyz="0" izz="3.782678e-04" />
             </inertial>
           <visual><origin rpy="0 0 0" xyz="0 0 0" /><geometry><mesh filename="package://asr_sdm/meshes/visual/screw_rotor_left_0.stl" /></geometry><material name="mat_screw_rotor_left_${idx}"><color rgba="0.678431 0.709804 0.741176 1" /></material></visual></link>
         <link name="screw_rotor_right_${idx}">
@@ -63,9 +66,9 @@
               </geometry>
             </collision>
             <inertial>
-              <mass value="0.0329145282292943" />
+              <mass value="0.3425" />
               <origin rpy="0 0 0" xyz="0.0 0.0 0.0" />
-              <inertia ixx="1.94322695895e-05" ixy="8.147e-13" ixz="5.3e-15" iyy="1.94371557899e-05" iyz="1.806e-13" izz="3.5687294149e-05" />
+              <inertia ixx="2.076920e-04" ixy="0" ixz="0" iyy="2.076920e-04" iyz="0" izz="3.782678e-04" />
             </inertial>
           <visual><origin rpy="0 0 0" xyz="0 0 0" /><geometry><mesh filename="package://asr_sdm/meshes/visual/screw_rotor_right_0.stl" /></geometry><material name="mat_screw_rotor_right_${idx}"><color rgba="0.678431 0.709804 0.741176 1" /></material></visual></link>
         <joint name="joint_screwdrive_segment_0__screw_rotor_left_0__${idx}" type="continuous">
@@ -85,19 +88,21 @@
 
     <!-- A / Cross / B 关节单元，末节跳过。 -->
     <xacro:if value="${idx + 1 &lt; int(N)}">
+            <!-- 关节组质量：每组 A + Cross + B 共 0.5 kg，按原比例 0.105:0.020:0.105 分配
+                 （A、B 各 0.2283 kg，Cross 0.0435 kg）。
+                 惯量：按网格包围尺寸的实心均质圆柱计算，质心沿用原 STL 值。 -->
             <link name="joint_unit_a_${idx}">
-              <!-- XM430-W350 与输出/从动侧安装附件的等效质量属性。 -->
-              <!-- 质量取 0.105 kg；惯量由 82 g STL 均匀分布结果按质量线性缩放。 -->
+              <!-- XM430-W350 与输出/从动侧安装附件。圆柱轴沿 z，r=0.029 h=0.0525。 -->
               <inertial>
-                <mass value="0.105" />
+                <mass value="0.2283" />
                 <origin rpy="0 0 0" xyz="-0.000354695736 -0.0000183839643 0.0219250269" />
                 <inertia
-                  ixx="3.69265338786e-05"
-                  ixy="-2.40610257648e-08"
-                  ixz="2.33629298824e-07"
-                  iyy="4.06736219268e-05"
-                  iyz="-2.83212124166e-08"
-                  izz="2.47155849478e-05" />
+                  ixx="1.004205e-04"
+                  ixy="0"
+                  ixz="0"
+                  iyy="1.004205e-04"
+                  iyz="0"
+                  izz="9.598370e-05" />
               </inertial>
               <visual>
                 <origin rpy="0 0 0" xyz="0 0 0" />
@@ -110,18 +115,17 @@
               </visual>
             </link>
             <link name="joint_unit_cross_${idx}">
-              <!-- 两个 FR12-H101K 正交连接及紧固件的等效质量属性。 -->
-              <!-- 质量取 0.020 kg；质心和惯量由组合 STL 的均匀质量分布计算。 -->
+              <!-- 两个 FR12-H101K 正交连接及紧固件。圆柱轴沿 y，r=0.021 h=0.0384。 -->
               <inertial>
-                <mass value="0.020" />
+                <mass value="0.0435" />
                 <origin rpy="0 0 0" xyz="0.000313986224 -0.018982444334 0.019003452419" />
                 <inertia
-                  ixx="3.85136165390e-06"
-                  ixy="-2.56677722305e-08"
-                  ixz="7.13023772897e-13"
-                  iyy="5.90814768259e-06"
-                  iyz="-3.88597622857e-13"
-                  izz="3.85104301667e-06" />
+                  ixx="1.013609e-05"
+                  ixy="0"
+                  ixz="0"
+                  iyy="9.586957e-06"
+                  iyz="0"
+                  izz="1.013609e-05" />
               </inertial>
               <visual>
                 <origin rpy="0 0 0" xyz="0 0 0" />
@@ -134,18 +138,17 @@
               </visual>
             </link>
             <link name="joint_unit_b_${idx}">
-              <!-- XM430-W350 与输出/从动侧安装附件的等效质量属性。 -->
-              <!-- 质量取 0.105 kg；惯量由 82 g STL 均匀分布结果按质量线性缩放。 -->
+              <!-- XM430-W350 与输出/从动侧安装附件。圆柱轴沿 x，r=0.029 h=0.0531。 -->
               <inertial>
-                <mass value="0.105" />
+                <mass value="0.2283" />
                 <origin rpy="0 0 0" xyz="-0.0169779299 0.000139808905 -0.0186162548" />
                 <inertia
-                  ixx="2.36615114444e-05"
-                  ixy="1.11368664330e-07"
-                  ixz="-5.46313091894e-07"
-                  iyy="3.97164045384e-05"
-                  iyz="8.17139817483e-10"
-                  izz="3.57206534120e-05" />
+                  ixx="9.598370e-05"
+                  ixy="0"
+                  ixz="0"
+                  iyy="1.016257e-04"
+                  iyz="0"
+                  izz="1.016257e-04" />
               </inertial>
               <visual>
                 <origin rpy="0 0 0" xyz="0 0 0" />

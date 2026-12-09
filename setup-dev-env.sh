@@ -3,7 +3,47 @@
 # Usage: ./setup-dev-env.sh [OPTIONS]
 # Note: -y option is only for CI.
 
+# --- AmphiX Forge Provision form (parsed by the app; see the adapter below) -
+# @title       asr_sdm_robo development environment
+# @description Install the development dependencies of asr_sdm_robo on Ubuntu 24.04. Tick what to install.
+# @description Runs non-interactively (-y) because the app cannot answer the confirmation prompt;
+# @description every step uses sudo, so passwordless sudo (or root) is required. Reboot after installing the NVIDIA driver.
+#
+# @option SETUP_LIST            bool "Only list components (--list)" false -- Print what can be installed, then exit
+# @option SETUP_COMMON          bool "Common packages (--common)" false -- Toolchain, CLI tools, Rust, Slint, matplot++, Pinocchio stack, c-periphery
+# @option SETUP_ROS             bool "ROS 2 jazzy (--ros)" false -- ROS 2 desktop + rosdep/colcon, ROS_DOMAIN_ID in ~/.bashrc
+# @option SETUP_NVIDIA          bool "NVIDIA stack (--nvidia)" false -- Driver, CUDA, cuDNN, TensorRT, OpenCV + CUDA (x86_64)
+# @option SETUP_PURGE_NVIDIA    bool "Purge NVIDIA stack first (--purge-nvidia)" false -- Removes every NVIDIA package; with NVIDIA ticked it is reinstalled afterwards
+# @option SETUP_NO_CUDA_DRIVERS bool "Keep current NVIDIA driver (--no-cuda-drivers)" false
+# @option SETUP_RUNTIME         bool "Runtime only (--runtime)" false -- Skip the dev packages of cuda / tensorrt
+# @option SETUP_REBUILD         bool "Rebuild source-built libraries (--rebuild)" false -- Even when the same version is already installed
+# @option ASR_SDM_DEPENDENCY_DIR    string "Dependency folder" -- Sources and builds; empty = ../dependency next to the repository
+# @option PINOCCHIO_INSTALL_PREFIX  string "Pinocchio install prefix" /opt/openrobots
+# @option PINOCCHIO_BUILD_COLLISION select:OFF|ON "Pinocchio collision support" OFF -- Builds Pinocchio's Coal-based collision module
+
 set -euo pipefail
+
+# --- AmphiX Forge adapter ----------------------------------------------------
+# The Provision page passes the @option values above as environment variables.
+# When started from there with no arguments, turn the SETUP_* ticks into the
+# usual flags (always with -y: the app has no terminal to answer prompts).
+# ASR_SDM_DEPENDENCY_DIR / PINOCCHIO_* are read by the script directly.
+# Command-line use is unchanged.
+if (( $# == 0 )) && [[ -n "${AMPHIX_PROVISION_DIR:-}" && -n "${SETUP_COMMON:-}" ]]; then
+    _amphix_args=()
+    [[ "${SETUP_LIST:-}" == true ]] && _amphix_args+=(--list)
+    [[ "${SETUP_COMMON:-}" == true ]] && _amphix_args+=(--common)
+    [[ "${SETUP_ROS:-}" == true ]] && _amphix_args+=(--ros)
+    [[ "${SETUP_NVIDIA:-}" == true ]] && _amphix_args+=(--nvidia)
+    [[ "${SETUP_PURGE_NVIDIA:-}" == true ]] && _amphix_args+=(--purge-nvidia)
+    [[ "${SETUP_NO_CUDA_DRIVERS:-}" == true ]] && _amphix_args+=(--no-cuda-drivers)
+    [[ "${SETUP_RUNTIME:-}" == true ]] && _amphix_args+=(--runtime)
+    [[ "${SETUP_REBUILD:-}" == true ]] && _amphix_args+=(--rebuild)
+    _amphix_args+=(-y)
+    echo "[amphix] $(basename "$0") ${_amphix_args[*]}"
+    set -- "${_amphix_args[@]}"
+    unset _amphix_args
+fi
 
 option_common=false
 option_ros=false

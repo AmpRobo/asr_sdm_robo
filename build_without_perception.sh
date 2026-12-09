@@ -28,7 +28,54 @@
 #   ./build_without_perception.sh --cmake-args -DCMAKE_BUILD_TYPE=Release
 #
 
+# --- AmphiX Forge Provision form (parsed by the app; see the adapter below) -
+# @title       Build workspace without perception
+# @description colcon build of every package except those under src/asr_sdm_universe/perception/ (and tensorrt_common).
+# @description The ROS setup file below is sourced first, since the app does not start from a sourced shell.
+#
+# @option BUILD_LIST_ONLY        bool "Only list skipped packages (--list-only)" false
+# @option BUILD_SYMLINK_INSTALL  bool "--symlink-install" true
+# @option BUILD_TYPE             select:default|Release|RelWithDebInfo|Debug "CMake build type" default -- default = leave CMAKE_BUILD_TYPE alone
+# @option BUILD_PARALLEL_WORKERS number:1..  "Parallel workers" -- Empty = colcon default
+# @option BUILD_EXTRA_ARGS       string "Extra colcon arguments" -- Space-separated, e.g. --packages-up-to asr_sdm_bringup
+# @option BUILD_ROS_SETUP        string "ROS setup file" /opt/ros/jazzy/setup.bash -- Sourced before building; empty = do not source
+
 set -euo pipefail
+
+# --- AmphiX Forge adapter ----------------------------------------------------
+# The Provision page passes the @option values above as environment variables.
+# When started from there with no arguments, source ROS and turn the BUILD_*
+# values into the usual options / colcon arguments. Command-line use is unchanged.
+if (( $# == 0 )) && [[ -n "${AMPHIX_PROVISION_DIR:-}" && -n "${BUILD_LIST_ONLY:-}" ]]; then
+  if [[ -n "${BUILD_ROS_SETUP:-}" ]]; then
+    if [[ ! -f "${BUILD_ROS_SETUP}" ]]; then
+      echo "ROS setup file not found: ${BUILD_ROS_SETUP}" >&2
+      exit 1
+    fi
+    echo "[amphix] source ${BUILD_ROS_SETUP}"
+    # ROS setup scripts reference unset variables
+    set +u
+    # shellcheck disable=SC1090
+    source "${BUILD_ROS_SETUP}"
+    set -u
+  fi
+  _amphix_args=()
+  [[ "${BUILD_LIST_ONLY}" == true ]] && _amphix_args+=(--list-only)
+  [[ "${BUILD_SYMLINK_INSTALL:-true}" == false ]] && _amphix_args+=(--no-symlink-install)
+  [[ -n "${BUILD_PARALLEL_WORKERS:-}" ]] && _amphix_args+=(--parallel-workers "${BUILD_PARALLEL_WORKERS}")
+  if [[ -n "${BUILD_EXTRA_ARGS:-}" ]]; then
+    read -r -a _amphix_extra <<<"${BUILD_EXTRA_ARGS}"
+    _amphix_args+=("${_amphix_extra[@]}")
+    unset _amphix_extra
+  fi
+  # --cmake-args swallows everything after it, so it goes last
+  if [[ -n "${BUILD_TYPE:-}" && "${BUILD_TYPE}" != default ]]; then
+    _amphix_args+=(--cmake-args "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}")
+  fi
+  echo "[amphix] $(basename "$0") ${_amphix_args[*]}"
+  set -- ${_amphix_args[@]+"${_amphix_args[@]}"}
+  unset _amphix_args
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="${SCRIPT_DIR}"
