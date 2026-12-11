@@ -5,8 +5,9 @@
 # Purpose:
 #   Build all colcon packages in the workspace except those under perception.
 #   Automatically scans src/asr_sdm_universe/perception/ and skips them via
-#   colcon --packages-skip. Also skips extra non-perception packages listed
-#   in EXTRA_SKIP_PACKAGES (e.g. tensorrt_common).
+#   colcon --packages-skip. Also scans the extra directories listed in
+#   EXTRA_SKIP_DIRS (e.g. localization/asr_sdm_video_inertial_navigation_systems)
+#   and skips extra packages listed in EXTRA_SKIP_PACKAGES (e.g. tensorrt_common).
 #
 # Notes:
 #   - Perception message packages under asr_sdm_msgs are not skipped
@@ -30,7 +31,7 @@
 
 # --- AmphiX Forge Provision form (parsed by the app; see the adapter below) -
 # @title       Build workspace without perception
-# @description colcon build of every package except those under src/asr_sdm_universe/perception/ (and tensorrt_common).
+# @description colcon build of every package except those under src/asr_sdm_universe/perception/, src/asr_sdm_universe/localization/asr_sdm_video_inertial_navigation_systems/ (and tensorrt_common).
 # @description The ROS setup file below is sourced first, since the app does not start from a sourced shell.
 #
 # @option BUILD_LIST_ONLY        bool "Only list skipped packages (--list-only)" false
@@ -80,6 +81,10 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="${SCRIPT_DIR}"
 PERCEPTION_DIR="${WORKSPACE_ROOT}/src/asr_sdm_universe/perception"
+# Directories outside perception whose packages should also be skipped
+EXTRA_SKIP_DIRS=(
+  "${WORKSPACE_ROOT}/src/asr_sdm_universe/localization/asr_sdm_video_inertial_navigation_systems"
+)
 # Packages outside perception that should also be skipped
 EXTRA_SKIP_PACKAGES=(tensorrt_common)
 
@@ -92,7 +97,9 @@ usage() {
 Usage: ./build_without_perception.sh [options] [colcon-args...]
 
 Build the workspace while skipping all packages under
-src/asr_sdm_universe/perception/, plus tensorrt_common.
+src/asr_sdm_universe/perception/ and
+src/asr_sdm_universe/localization/asr_sdm_video_inertial_navigation_systems/,
+plus tensorrt_common.
 
 Options:
   --list-only           Print packages that would be skipped and exit
@@ -132,8 +139,17 @@ if [[ ! -d "${PERCEPTION_DIR}" ]]; then
   exit 1
 fi
 
+SCAN_DIRS=("${PERCEPTION_DIR}")
+for dir in "${EXTRA_SKIP_DIRS[@]}"; do
+  if [[ -d "${dir}" ]]; then
+    SCAN_DIRS+=("${dir}")
+  else
+    echo "Warning: skip directory not found, ignoring: ${dir}" >&2
+  fi
+done
+
 mapfile -t SKIP_PACKAGES < <(
-  find "${PERCEPTION_DIR}" -name package.xml -print0 \
+  find "${SCAN_DIRS[@]}" -name package.xml -print0 \
     | xargs -0 grep -h '<name>' \
     | sed -E 's/.*<name>([^<]+)<\/name>.*/\1/' \
     | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
