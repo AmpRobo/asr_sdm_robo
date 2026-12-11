@@ -19,6 +19,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define RNG_ZIG_LAY_BITS 8
 
 typedef struct {
@@ -89,5 +93,9 @@ static inline float rng_norm_old(void) {
 
   return result;
 }
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 #endif // _RNG_H
