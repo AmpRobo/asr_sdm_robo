@@ -1,0 +1,30 @@
+amphix_forge_bridge:
+  ros__parameters:
+    # Shown in AmphiX Forge. Empty robot_id / robot_name: derived from the hostname.
+    robot_id: ""
+    robot_name: ""
+    robot_model: "ASR-SDM"
+
+    # Network. The app scans udp/discovery_port and connects to tcp/port.
+    bind_address: "0.0.0.0"
+    port: 47801
+    discovery_enabled: true
+    discovery_port: 47800
+    # Shared secret the app must send (Robots > Add robot > Token).
+    # Empty = anyone on the LAN can connect and send commands. Can also be set with
+    # the AMPHIX_FORGE_TOKEN environment variable.
+    auth_token: ""
+    telemetry_rate: 20.0
+
+    # Inputs
+    joint_state_topic: "/control/joint_states"
+    robot_description_topic: "/robot_description"
+    battery_topic: "/battery_state"        # sensor_msgs/BatteryState; "" = none
+    temperature_topic: ""                  # sensor_msgs/Temperature; "" = CPU thermal zones
+    mode_topic: "/amphix_forge/mode"       # std_msgs/String idle|running|homing|estop; "" = none
+    # Only show these joints, in this order (default: every joint in joint_state_topic).
+    # joint_names: ["joint_joint_unit_a__joint_unit_cross__0", "joint_joint_unit_cross__joint_unit_b__0"]
+
+    # Outputs
+    command_topic: "/amphix_forge/command"  # std_msgs/String home|run|stop|estop
+    estop_topic: "/amphix_forge/estop"      # std_msgs/Bool, transient local

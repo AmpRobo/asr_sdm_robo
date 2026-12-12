@@ -1,0 +1,76 @@
+cmake_minimum_required(VERSION 3.20)
+project(amphix_forge_bridge)
+
+if(NOT CMAKE_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD 17)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+endif()
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(tinyxml2_vendor REQUIRED)
+find_package(TinyXML2 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
+find_package(Threads REQUIRED)
+
+# Protocol + network server. Free of any ROS dependency so it can be unit tested on its own.
+add_library(amphix_forge_bridge_core STATIC
+  src/protocol.cpp
+  src/server.cpp
+)
+target_include_directories(amphix_forge_bridge_core PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+)
+target_link_libraries(amphix_forge_bridge_core PUBLIC
+  PkgConfig::JSONCPP
+  tinyxml2::tinyxml2
+  Threads::Threads
+)
+
+add_executable(amphix_forge_bridge src/bridge_node.cpp)
+target_link_libraries(amphix_forge_bridge PRIVATE
+  amphix_forge_bridge_core
+  rclcpp::rclcpp
+  ${std_msgs_TARGETS}
+  ${sensor_msgs_TARGETS}
+)
+
+install(
+  TARGETS amphix_forge_bridge
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(
+  DIRECTORY config launch
+  DESTINATION share/${PROJECT_NAME}
+)
+
+install(FILES README.md
+  DESTINATION share/${PROJECT_NAME}
+)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_protocol test/test_protocol.cpp)
+  target_link_libraries(test_protocol amphix_forge_bridge_core)
+
+  ament_add_gtest(test_server test/test_server.cpp)
+  target_link_libraries(test_server amphix_forge_bridge_core)
+
+  find_package(ament_lint_auto REQUIRED)
+  # This workspace formats with its own .clang-format and carries no per-file
+  # copyright blocks, so the ament equivalents would only fight it.
+  set(ament_cmake_copyright_FOUND TRUE)
+  set(ament_cmake_cpplint_FOUND TRUE)
+  set(ament_cmake_uncrustify_FOUND TRUE)
+  ament_lint_auto_find_test_dependencies()
+endif()
+
+ament_package()
