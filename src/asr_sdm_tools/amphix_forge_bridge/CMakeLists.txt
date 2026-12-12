@@ -18,18 +18,22 @@ find_package(tinyxml2_vendor REQUIRED)
 find_package(TinyXML2 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
+pkg_check_modules(MOSQUITTO REQUIRED IMPORTED_TARGET libmosquitto)
 find_package(Threads REQUIRED)
 
-# Protocol + network server. Free of any ROS dependency so it can be unit tested on its own.
+# Protocol, LAN discovery and the MQTT client. Free of any ROS dependency so it can be unit
+# tested on its own.
 add_library(amphix_forge_bridge_core STATIC
   src/protocol.cpp
-  src/server.cpp
+  src/discovery.cpp
+  src/mqtt_link.cpp
 )
 target_include_directories(amphix_forge_bridge_core PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
 )
 target_link_libraries(amphix_forge_bridge_core PUBLIC
   PkgConfig::JSONCPP
+  PkgConfig::MOSQUITTO
   tinyxml2::tinyxml2
   Threads::Threads
 )
@@ -61,8 +65,12 @@ if(BUILD_TESTING)
   ament_add_gtest(test_protocol test/test_protocol.cpp)
   target_link_libraries(test_protocol amphix_forge_bridge_core)
 
-  ament_add_gtest(test_server test/test_server.cpp)
-  target_link_libraries(test_server amphix_forge_bridge_core)
+  ament_add_gtest(test_discovery test/test_discovery.cpp)
+  target_link_libraries(test_discovery amphix_forge_bridge_core)
+
+  # Starts a private mosquitto broker on a free port; skipped when mosquitto is not installed.
+  ament_add_gtest(test_mqtt_link test/test_mqtt_link.cpp TIMEOUT 60)
+  target_link_libraries(test_mqtt_link amphix_forge_bridge_core)
 
   find_package(ament_lint_auto REQUIRED)
   # This workspace formats with its own .clang-format and carries no per-file

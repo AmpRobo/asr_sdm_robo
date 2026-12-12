@@ -135,7 +135,7 @@ print_help() {
     echo "  --help                  Display this help message"
     echo "  -h                      Display this help message"
     echo "  --list                  List all installable components"
-    echo "  --common                Install common development packages (toolchain, git, python3, CLI tools,"
+    echo "  --common                Install common development packages (toolchain, git, python3, CLI tools, MQTT,"
     echo "                          Coral GUI, Rust >= ${rust_min_version}, Slint ${slint_version} C++, matplot++ ${matplotpp_version},"
     echo "                          Pinocchio ${pinocchio_version} / eigenpy ${eigenpy_version} / Coal ${coal_version},"
     echo "                          c-periphery ${periphery_version} static library, all from source)"
@@ -165,8 +165,8 @@ print_list() {
     echo ""
     echo "  Flag          Component    Description"
     echo "  ----          ---------    -----------"
-    echo "  --common      Common       Install build toolchain, git, python3, CLI tools, Coral GUI libraries,"
-    echo "                             Rust stable >= ${rust_min_version} via rustup (into ~/.cargo, ~/.rustup)"
+    echo "  --common      Common       Install build toolchain, git, python3, CLI tools, MQTT (mosquitto),"
+    echo "                             Coral GUI libraries, Rust stable >= ${rust_min_version} via rustup (into ~/.cargo, ~/.rustup)"
     echo "                             and the source-built libraries below"
     echo "  --ros         ROS 2        Install ROS 2 ${ros_distro} desktop + rosdep/colcon (Ubuntu 24.04),"
     echo "                             and set ROS_DOMAIN_ID=${ros_domain_id} in ~/.bashrc"
@@ -345,6 +345,10 @@ install_common() {
         libxcb-shape0-dev
         libxcb-xfixes0-dev
         libssl-dev
+        # MQTT (amphix_forge_bridge: libmosquitto client library, broker and CLI tools)
+        libmosquitto-dev
+        mosquitto
+        mosquitto-clients
         # Everyday CLI tools
         vim
         tmux

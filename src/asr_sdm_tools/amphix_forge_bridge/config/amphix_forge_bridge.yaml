@@ -1,20 +1,31 @@
 amphix_forge_bridge:
   ros__parameters:
     # Shown in AmphiX Forge. Empty robot_id / robot_name: derived from the hostname.
+    # robot_id becomes a topic level: A-Z a-z 0-9 . _ - only, unique per broker.
     robot_id: ""
     robot_name: ""
     robot_model: "ASR-SDM"
 
-    # Network. The app scans udp/discovery_port and connects to tcp/port.
-    bind_address: "0.0.0.0"
-    port: 47801
+    # MQTT broker. Default: mosquitto on this robot (LAN use; see config/mosquitto/).
+    # For access across networks point this at a shared broker, with TLS:
+    #   broker_url: "mqtts://broker.example.com:8883"
+    broker_url: "mqtt://localhost:1883"
+    broker_username: ""
+    # Prefer the AMPHIX_FORGE_MQTT_PASSWORD environment variable over writing it here.
+    broker_password: ""
+    broker_ca_file: ""                     # mqtts only; "" = system CA store
+    topic_prefix: "amphix/v1"              # must match the app's broker setting
+
+    # 20 Hz telemetry only while an app is watching (saves bandwidth on remote brokers).
+    telemetry_rate: 20.0
+    telemetry_on_demand: true
+
+    # LAN discovery: answers the app's UDP scan with the broker to use.
     discovery_enabled: true
     discovery_port: 47800
-    # Shared secret the app must send (Robots > Add robot > Token).
-    # Empty = anyone on the LAN can connect and send commands. Can also be set with
-    # the AMPHIX_FORGE_TOKEN environment variable.
-    auth_token: ""
-    telemetry_rate: 20.0
+    # Broker address to announce. "" = broker_url, or this robot's own address when
+    # broker_url is localhost. Set it when the app must use another address (NAT, DNS name).
+    announce_broker_url: ""
 
     # Inputs
     joint_state_topic: "/control/joint_states"

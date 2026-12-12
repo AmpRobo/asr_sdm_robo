@@ -1,24 +1,29 @@
 #pragma once
 
-/// Wire format and pure helpers of the AmphiX Forge bridge (no ROS dependency, unit tested).
+/// MQTT layout and pure helpers of the AmphiX Forge bridge (no ROS / MQTT dependency, unit tested).
 ///
-/// Discovery (UDP, port kDiscoveryPort)
-///   app -> broadcast   {"amphix": "discover", "v": 1}
-///   bridge -> app      {"amphix": "announce", "v": 1, "id", "name", "model", "host",
-///                       "port", "ros_distro", "domain_id", "auth"}
+/// Every robot owns `<topic_prefix>/robots/<robot_id>/` on the broker:
 ///
-/// Link (TCP, port kDefaultPort): one JSON object per line (UTF-8, '\n').
-///   app -> bridge      {"op": "hello", "id": 1, "v": 1, "token": "..."}
-///   bridge -> app      {"op": "result", "id": 1, "ok": true, "v": 1, "robot": {...descriptor}}
-///   app -> bridge      {"op": "command", "id": 2, "command": {"type": "home|run|stop|estop"}}
-///   app -> bridge      {"op": "ping", "id": 3}
-///   bridge -> app      {"op": "result", "id": N, "ok": bool, "message"?: str}
-///   bridge -> app      {"op": "telemetry", "t": ms, "joints": [deg|null], "battery": %|null,
-///                       "temperature": degC|null, "mode": "idle|running|homing|estop"}
-///   bridge -> app      {"op": "descriptor", "robot": {...descriptor}}   (joint set changed)
+///   info        retained, QoS 1   descriptor: {"v", "id", "name", "model", "joint_names",
+///                                 "joint_limits", "rate_hz", "temperature_label", "host",
+///                                 "ros_distro", "domain_id"}; republished when it changes
+///   status      retained, QoS 1   {"online": true, "t"}; the last will sets {"online": false}
+///   state       retained, QoS 1   {"mode", "battery", "temperature", "t"}: last known, on change
+///                                 and at least every kStatePeriod
+///   telemetry   QoS 0             {"t", "joints": [deg|null], "battery", "temperature", "mode"}
+///                                 at telemetry_rate, only while a `watch` arrived within
+///                                 kWatchTimeout (unless telemetry_on_demand is false)
+///   watch       QoS 0             {"client"}: viewer heartbeat (app side, every 2 s)
+///   command     QoS 1             {"id", "reply_to", "command": {"type": "home|run|stop|estop"}};
+///                                 retained commands are ignored
+///   result/<c>  QoS 1             {"id", "ok", "message"?} published to the command's reply_to
 ///
-/// Descriptor: {"id", "name", "model", "joint_names": [str], "joint_limits": [[min, max]],
-///              "rate_hz", "temperature_label"}
+/// LAN discovery (UDP, port kDiscoveryPort) tells the app which broker the bridge uses:
+///   app -> broadcast   {"amphix": "discover", "v": 2}
+///   bridge -> app      {"amphix": "announce", "v": 2, "id", "name", "model", "host",
+///                       "ros_distro", "domain_id", "broker_url", "broker_port", "topic_prefix"}
+///   An empty broker_url means "the broker runs on this robot": the app uses the reply's
+///   source address with broker_port.
 ///
 /// Joint positions are sent in degrees for revolute / continuous joints (continuous ones
 /// wrapped to [-180, 180)), in millimetres for prismatic joints.
@@ -27,6 +32,7 @@
 
 #include <json/value.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -39,11 +45,15 @@
 namespace amphix_forge_bridge
 {
 
-constexpr int kProtocolVersion = 1;
+constexpr int kProtocolVersion = 2;
 constexpr int kDiscoveryPort = 47800;
-constexpr int kDefaultPort = 47801;
-/// Lines longer than this are rejected (protects the bridge from garbage input).
-constexpr std::size_t kMaxLineBytes = 64 * 1024;
+constexpr int kDefaultMqttPort = 1883;
+constexpr int kDefaultMqttsPort = 8883;
+constexpr const char * kDefaultTopicPrefix = "amphix/v1";
+/// Telemetry keeps flowing this long after the last `watch` heartbeat.
+constexpr auto kWatchTimeout = std::chrono::seconds(6);
+/// `state` is republished at least this often, even without changes.
+constexpr auto kStatePeriod = std::chrono::seconds(30);
 
 constexpr double kDefaultLimitMin = -180.0;
 constexpr double kDefaultLimitMax = 180.0;
@@ -51,15 +61,55 @@ constexpr double kDefaultLimitMax = 180.0;
 /// True for "idle", "running", "homing", "estop".
 bool isMode(std::string_view mode);
 
-/// One message as a newline-terminated compact JSON line; NaN / inf become null.
+/// Compact single-line JSON (no trailing newline); NaN / inf become null.
 std::string encode(const Json::Value & message);
 
-/// Parse one received line; nullopt unless it is a JSON object.
-std::optional<Json::Value> decode(std::string_view line);
+/// Parse a payload; nullopt unless it is a JSON object.
+std::optional<Json::Value> decode(std::string_view text);
 
-// ------------------------------------------------------------------ discovery
+// ------------------------------------------------------------------ topics
 
-bool isDiscover(std::string_view datagram);
+/// One topic level as used for robot / client ids: [A-Za-z0-9._-], 1..64 characters.
+bool isTopicLevel(std::string_view level);
+
+/// `a/b/c` made of valid topic levels.
+bool isValidPrefix(std::string_view prefix);
+
+/// `value` turned into a valid topic level (invalid characters become '-'); "robot" if empty.
+std::string sanitizeTopicLevel(std::string_view value);
+
+struct Topics
+{
+  std::string info;
+  std::string status;
+  std::string state;
+  std::string telemetry;
+  std::string watch;
+  std::string command;
+  /// `.../result/`; a reply topic is this plus one client id level.
+  std::string result_prefix;
+};
+
+Topics robotTopics(const std::string & prefix, const std::string & robot_id);
+
+// ------------------------------------------------------------------ broker
+
+struct BrokerAddress
+{
+  bool tls = false;
+  std::string host;
+  int port = kDefaultMqttPort;
+};
+
+/// `mqtt://` / `tcp://` (plain) or `mqtts://` / `ssl://` / `tls://` URL, or bare `host[:port]`.
+/// WebSocket URLs are not supported by the bridge (libmosquitto speaks plain MQTT).
+std::optional<BrokerAddress> parseBrokerUrl(std::string_view url);
+
+std::string formatBrokerUrl(const BrokerAddress & address);
+
+bool isLocalHost(std::string_view host);
+
+// ------------------------------------------------------------------ messages
 
 struct AnnounceInfo
 {
@@ -67,13 +117,42 @@ struct AnnounceInfo
   std::string name;
   std::string model;
   std::string host;
-  int port = kDefaultPort;
   std::string ros_distro;
   int domain_id = 0;
-  bool auth = false;
+  /// Empty = the broker runs on this robot (see the header comment).
+  std::string broker_url;
+  int broker_port = kDefaultMqttPort;
+  std::string topic_prefix = kDefaultTopicPrefix;
 };
 
+bool isDiscover(std::string_view datagram);
 Json::Value announce(const AnnounceInfo & info);
+
+Json::Value statusMessage(bool online, std::int64_t t_ms);
+
+struct StateSnapshot
+{
+  std::string mode = "idle";
+  std::optional<double> battery;
+  std::optional<double> temperature;
+};
+
+Json::Value stateMessage(const StateSnapshot & state, std::int64_t t_ms);
+
+/// Worth republishing: mode changed, or battery / temperature moved by at least 1 (or appeared /
+/// disappeared).
+bool stateChanged(const StateSnapshot & before, const StateSnapshot & after);
+
+struct CommandRequest
+{
+  Json::Value id;
+  std::string reply_to;
+  std::string type;
+};
+
+/// A `command` payload; nullopt when malformed or when reply_to is not one of this robot's
+/// result topics (the bridge must not be made to publish elsewhere).
+std::optional<CommandRequest> parseCommand(std::string_view payload, const Topics & topics);
 
 // ------------------------------------------------------------------ joints
 
@@ -115,8 +194,12 @@ struct DescriptorInfo
   std::string model;
   double rate_hz = 20.0;
   std::string temperature_label;
+  std::string host;
+  std::string ros_distro;
+  int domain_id = 0;
 };
 
+/// The `info` payload.
 Json::Value descriptor(
   const DescriptorInfo & info, const std::vector<std::string> & joint_names,
   const UrdfJoints & urdf);
@@ -144,8 +227,5 @@ std::optional<double> batteryPercent(double percentage);
 
 /// `value` as a JSON number, or null.
 Json::Value nullable(std::optional<double> value);
-
-/// Constant-time string comparison (for the auth token).
-bool constantTimeEquals(std::string_view a, std::string_view b);
 
 }  // namespace amphix_forge_bridge

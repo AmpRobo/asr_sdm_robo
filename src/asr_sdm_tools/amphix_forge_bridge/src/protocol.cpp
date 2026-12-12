@@ -6,6 +6,7 @@
 #include <tinyxml2.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <memory>
@@ -75,12 +76,12 @@ bool isMode(std::string_view mode)
 
 std::string encode(const Json::Value & message)
 {
-  return Json::writeString(writerBuilder(), finite(message)) + "\n";
+  return Json::writeString(writerBuilder(), finite(message));
 }
 
-std::optional<Json::Value> decode(std::string_view line)
+std::optional<Json::Value> decode(std::string_view text)
 {
-  line = trim(line);
+  const std::string_view line = trim(text);
   if (line.empty()) {
     return std::nullopt;
   }
@@ -99,7 +100,132 @@ std::optional<Json::Value> decode(std::string_view line)
   return root;
 }
 
-// ------------------------------------------------------------------ discovery
+// ------------------------------------------------------------------ topics
+
+bool isTopicLevel(std::string_view level)
+{
+  if (level.empty() || level.size() > 64) {
+    return false;
+  }
+  return std::all_of(level.begin(), level.end(), [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-';
+  });
+}
+
+bool isValidPrefix(std::string_view prefix)
+{
+  if (prefix.empty() || prefix.size() > 128) {
+    return false;
+  }
+  std::size_t start = 0;
+  while (true) {
+    const auto slash = prefix.find('/', start);
+    if (!isTopicLevel(prefix.substr(start, slash - start))) {
+      return false;
+    }
+    if (slash == std::string_view::npos) {
+      return true;
+    }
+    start = slash + 1;
+  }
+}
+
+std::string sanitizeTopicLevel(std::string_view value)
+{
+  std::string out;
+  for (char c : value.substr(0, 64)) {
+    const bool ok = std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-';
+    out.push_back(ok ? c : '-');
+  }
+  return out.empty() ? "robot" : out;
+}
+
+Topics robotTopics(const std::string & prefix, const std::string & robot_id)
+{
+  const std::string base = prefix + "/robots/" + robot_id + "/";
+  return {base + "info",    base + "status",  base + "state",  base + "telemetry",
+          base + "watch",   base + "command", base + "result/"};
+}
+
+// ------------------------------------------------------------------ broker
+
+std::optional<BrokerAddress> parseBrokerUrl(std::string_view url)
+{
+  url = trim(url);
+  BrokerAddress address;
+  const auto scheme_end = url.find("://");
+  if (scheme_end != std::string_view::npos) {
+    std::string scheme(url.substr(0, scheme_end));
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    if (scheme == "mqtts" || scheme == "ssl" || scheme == "tls") {
+      address.tls = true;
+    } else if (scheme != "mqtt" && scheme != "tcp") {
+      return std::nullopt;
+    }
+    url.remove_prefix(scheme_end + 3);
+  }
+  if (const auto slash = url.find('/'); slash != std::string_view::npos) {
+    if (url.substr(slash) != "/") {
+      return std::nullopt;  // paths only make sense for WebSockets
+    }
+    url = url.substr(0, slash);
+  }
+  if (url.find('@') != std::string_view::npos) {
+    return std::nullopt;  // credentials belong in broker_username / broker_password
+  }
+  std::string_view host = url;
+  std::string_view port;
+  if (!url.empty() && url.front() == '[') {
+    const auto close = url.find(']');
+    if (close == std::string_view::npos) {
+      return std::nullopt;
+    }
+    host = url.substr(1, close - 1);
+    const auto rest = url.substr(close + 1);
+    if (!rest.empty()) {
+      if (rest.front() != ':') {
+        return std::nullopt;
+      }
+      port = rest.substr(1);
+    }
+  } else if (const auto colon = url.rfind(':'); colon != std::string_view::npos) {
+    host = url.substr(0, colon);
+    port = url.substr(colon + 1);
+  }
+  if (host.empty()) {
+    return std::nullopt;
+  }
+  address.host = std::string(host);
+  address.port = address.tls ? kDefaultMqttsPort : kDefaultMqttPort;
+  if (!port.empty()) {
+    if (port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) {
+          return std::isdigit(static_cast<unsigned char>(c));
+        })) {
+      return std::nullopt;
+    }
+    address.port = std::stoi(std::string(port));
+    if (address.port < 1 || address.port > 65535) {
+      return std::nullopt;
+    }
+  }
+  return address;
+}
+
+std::string formatBrokerUrl(const BrokerAddress & address)
+{
+  const bool v6 = address.host.find(':') != std::string::npos;
+  return std::string(address.tls ? "mqtts://" : "mqtt://") + (v6 ? "[" : "") + address.host +
+         (v6 ? "]" : "") + ":" + std::to_string(address.port);
+}
+
+bool isLocalHost(std::string_view host)
+{
+  return host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0;
+}
+
+// ------------------------------------------------------------------ messages
 
 bool isDiscover(std::string_view datagram)
 {
@@ -117,11 +243,72 @@ Json::Value announce(const AnnounceInfo & info)
   m["name"] = info.name;
   m["model"] = info.model;
   m["host"] = info.host;
-  m["port"] = info.port;
   m["ros_distro"] = info.ros_distro;
   m["domain_id"] = info.domain_id;
-  m["auth"] = info.auth;
+  m["broker_url"] = info.broker_url;
+  m["broker_port"] = info.broker_port;
+  m["topic_prefix"] = info.topic_prefix;
   return m;
+}
+
+Json::Value statusMessage(bool online, std::int64_t t_ms)
+{
+  Json::Value m(Json::objectValue);
+  m["online"] = online;
+  m["t"] = static_cast<Json::Int64>(t_ms);
+  return m;
+}
+
+Json::Value stateMessage(const StateSnapshot & state, std::int64_t t_ms)
+{
+  Json::Value m(Json::objectValue);
+  m["mode"] = state.mode;
+  m["battery"] = nullable(state.battery);
+  m["temperature"] = nullable(state.temperature);
+  m["t"] = static_cast<Json::Int64>(t_ms);
+  return m;
+}
+
+namespace
+{
+
+bool movedBy(const std::optional<double> & a, const std::optional<double> & b, double step)
+{
+  if (a.has_value() != b.has_value()) {
+    return true;
+  }
+  return a && std::abs(*a - *b) >= step;
+}
+
+}  // namespace
+
+bool stateChanged(const StateSnapshot & before, const StateSnapshot & after)
+{
+  return before.mode != after.mode || movedBy(before.battery, after.battery, 1.0) ||
+         movedBy(before.temperature, after.temperature, 1.0);
+}
+
+std::optional<CommandRequest> parseCommand(std::string_view payload, const Topics & topics)
+{
+  const auto message = decode(payload);
+  if (!message) {
+    return std::nullopt;
+  }
+  const Json::Value & command = (*message)["command"];
+  const Json::Value & reply_to = (*message)["reply_to"];
+  if (!command.isObject() || !command["type"].isString() || !reply_to.isString()) {
+    return std::nullopt;
+  }
+  CommandRequest request;
+  request.id = message->get("id", Json::Value(Json::nullValue));
+  request.reply_to = reply_to.asString();
+  request.type = command["type"].asString();
+  const auto & prefix = topics.result_prefix;
+  if (request.reply_to.rfind(prefix, 0) != 0 ||
+      !isTopicLevel(std::string_view(request.reply_to).substr(prefix.size()))) {
+    return std::nullopt;
+  }
+  return request;
 }
 
 // ------------------------------------------------------------------ joints
@@ -226,6 +413,10 @@ Json::Value descriptor(
   d["joint_limits"] = limits;
   d["rate_hz"] = info.rate_hz;
   d["temperature_label"] = info.temperature_label;
+  d["host"] = info.host;
+  d["ros_distro"] = info.ros_distro;
+  d["domain_id"] = info.domain_id;
+  d["v"] = kProtocolVersion;
   return d;
 }
 
@@ -287,18 +478,6 @@ std::optional<double> batteryPercent(double percentage)
 Json::Value nullable(std::optional<double> value)
 {
   return value && std::isfinite(*value) ? Json::Value(*value) : Json::Value(Json::nullValue);
-}
-
-bool constantTimeEquals(std::string_view a, std::string_view b)
-{
-  unsigned char diff = a.size() == b.size() ? 0 : 1;
-  const std::size_t n = std::max(a.size(), b.size());
-  for (std::size_t i = 0; i < n; ++i) {
-    const auto x = static_cast<unsigned char>(i < a.size() ? a[i] : 0);
-    const auto y = static_cast<unsigned char>(i < b.size() ? b[i] : 0);
-    diff |= x ^ y;
-  }
-  return diff == 0;
 }
 
 }  // namespace amphix_forge_bridge

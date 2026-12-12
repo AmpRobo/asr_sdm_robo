@@ -4,9 +4,9 @@
   <name>amphix_forge_bridge</name>
   <version>0.1.0</version>
   <description>
-    LAN bridge between the robot's ROS 2 graph and the AmphiX Forge desktop / web app:
+    Bridge between the robot's ROS 2 graph and the AmphiX Forge desktop / web app:
     UDP discovery, joint / battery / temperature telemetry and Home / Run / Stop / E-STOP commands
-    over a line-delimited JSON TCP link.
+    through an MQTT broker (on the robot, a server or the cloud).
   </description>
   <maintainer email="micheal.wang@hotmail.com">Xiaoyu0601-Wang</maintainer>
   <license>Apache-2.0</license>
@@ -19,9 +19,13 @@
   <depend>sensor_msgs</depend>
   <depend>tinyxml2_vendor</depend>
   <depend>libjsoncpp-dev</depend>
+  <!-- libmosquitto (MQTT client library) -->
+  <depend>mosquitto-dev</depend>
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <!-- The default broker_url is a broker on the robot itself. -->
+  <exec_depend>mosquitto</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_lint_auto</test_depend>

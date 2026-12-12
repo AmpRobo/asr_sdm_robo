@@ -1,48 +1,84 @@
 # amphix_forge_bridge
 
-Connects the robot's ROS 2 graph to [AmphiX Forge](https://github.com/AmpRobo/amphix_forge)
-over the LAN. AmphiX Forge does not need ROS 2 installed: it finds the bridge with a UDP
-broadcast and talks to it over one TCP connection (line-delimited JSON).
+Publishes the robot's ROS 2 state to an MQTT broker for
+[AmphiX Forge](https://github.com/AmpRobo/amphix_forge) and carries its commands back.
+AmphiX Forge does not need ROS 2: it connects to the same broker, and every robot announced
+there shows up in its robot list by itself, with presence and last known state.
 
 ```text
- AmphiX Forge (desktop / web server)           Robot
- ───────────────────────────────────           ──────────────────────────────────────────
- Robots > Add robot > Scan  ── udp/47800 ──►   amphix_forge_bridge ◄── /control/joint_states
- Connect                    ── tcp/47801 ──►    (rclcpp node)      ◄── /robot_description
-   telemetry 20 Hz          ◄──────────────                        ◄── /battery_state, /amphix_forge/mode
-   Home / Run / Stop / E-STOP ────────────►                        ──► /amphix_forge/command, /amphix_forge/estop
+                                MQTT broker
+ AmphiX Forge   ◄──────────►  (on the robot, a server  ◄──────────►  amphix_forge_bridge ◄── /control/joint_states
+ (desktop / web)  subscribe     or the cloud)            publish        (rclcpp node)       ◄── /robot_description
+                  command                                 retained                          ◄── /battery_state, /amphix_forge/mode
+                                                          info/status/state                 ──► /amphix_forge/command, /amphix_forge/estop
+ Add broker > Scan ─── udp/47800 (LAN only: "which broker do you use?") ──►
 ```
 
-C++17 `rclcpp` node. Besides `std_msgs` / `sensor_msgs` it needs only TinyXML2 (URDF, via
-`tinyxml2_vendor`) and JsonCpp (`libjsoncpp-dev`); networking is plain POSIX sockets on one
-`poll()` thread, so `rosdep install --from-paths src --ignore-src -y` covers everything.
+Both sides connect **outbound** to the broker, so a robot behind NAT or on mobile data is
+reachable as long as both can reach the broker.
 
-| Source | Contents |
-| --- | --- |
-| `include/amphix_forge_bridge/protocol.hpp` | Wire format and pure helpers (URDF parsing, unit conversion, mode rules) |
-| `include/amphix_forge_bridge/server.hpp` | UDP discovery + TCP server, no ROS dependency |
-| `src/bridge_node.cpp` | The ROS 2 node: subscriptions, publishers, parameters |
+## Topics
+
+Under `<topic_prefix>/robots/<robot_id>/` (default prefix `amphix/v1`):
+
+| Topic | Flags | Contents |
+| --- | --- | --- |
+| `info` | retained, QoS 1 | Name, model, joint names and limits, telemetry rate, ROS distro / domain |
+| `status` | retained, QoS 1 | `{"online": true}`; the broker publishes `{"online": false}` (last will) if the bridge drops off, and the bridge does on clean shutdown |
+| `state` | retained, QoS 1 | Last known mode / battery / temperature: on change, at least every 30 s |
+| `telemetry` | QoS 0 | Joints, battery, temperature, mode at `telemetry_rate` (20 Hz), **only while an app is watching** |
+| `watch` | QoS 0 | App heartbeat (every 2 s) that keeps telemetry flowing for 6 s |
+| `command` | QoS 1 | `{"id", "reply_to", "command": {"type"}}` from the app. Retained commands are ignored |
+| `result/<client>` | QoS 1 | `{"id", "ok", "message"?}` reply to that app |
+
+Retained topics give the app the robot's last known details the moment it connects, even
+while the robot is offline. The full layout is documented in
+[`include/amphix_forge_bridge/protocol.hpp`](include/amphix_forge_bridge/protocol.hpp).
+
+## Broker setup
+
+**Broker on the robot** (simplest, LAN use): `rosdep install` installs `mosquitto` as a
+dependency of this package. Then:
+
+```bash
+sudo cp config/mosquitto/amphix_forge.conf /etc/mosquitto/conf.d/
+sudo cp config/mosquitto/amphix_forge.acl /etc/mosquitto/
+# one user per robot, named like its robot_id (default: the host name), and one for the app
+sudo mosquitto_passwd -c /etc/mosquitto/amphix_forge.passwd "$(hostname)"
+sudo mosquitto_passwd /etc/mosquitto/amphix_forge.passwd forge
+sudo chown mosquitto: /etc/mosquitto/amphix_forge.passwd
+sudo systemctl restart mosquitto
+sudo ufw allow 1883/tcp && sudo ufw allow 47800/udp   # if ufw is enabled
+```
+
+**Shared broker** (several robots, remote access): run mosquitto (or any MQTT 3.1.1 broker)
+on a server reachable by robots and operators, with the same ACL file and the TLS listener
+from `amphix_forge.conf`, and set `broker_url: "mqtts://broker.example.com:8883"` on every
+robot. LAN discovery still works and points the app at that broker.
+
+The ACL lets each robot write only below its own `robots/<robot_id>/`, and the `forge` user
+read everything and send commands. Without a password file (`allow_anonymous true`) anyone who
+reaches the broker can command the robots.
 
 ## Build and run
 
 ```bash
+rosdep install --from-paths src --ignore-src -y     # libmosquitto-dev, mosquitto, jsoncpp, ...
 colcon build --packages-select amphix_forge_bridge
 source install/setup.bash
-ros2 launch amphix_forge_bridge amphix_forge_bridge.launch.py
-# with a token (recommended on shared networks):
-ros2 launch amphix_forge_bridge amphix_forge_bridge.launch.py auth_token:=my-secret
+ros2 launch amphix_forge_bridge amphix_forge_bridge.launch.py broker_username:="$(hostname)" broker_password:=...
+# a shared broker instead of the local one:
+ros2 launch amphix_forge_bridge amphix_forge_bridge.launch.py broker_url:=mqtts://broker.example.com:8883 ...
 ```
 
-Then in AmphiX Forge: **Robots → Add robot → Scan LAN**, pick the robot (enter the token if
-it asks for one) and **Connect**. If the broadcast is blocked (different subnet, VPN, Wi-Fi
-client isolation), enter the robot's IP address and port `47801` by hand.
+Launch arguments `broker_url`, `broker_username`, `robot_id`, `robot_name` and `topic_prefix`
+override the parameter file when given; `broker_password` is passed as the
+`AMPHIX_FORGE_MQTT_PASSWORD` environment variable (used when the `broker_password` parameter is
+empty). The bridge keeps retrying until the broker is reachable, and reconnects by itself.
 
-Firewall on the robot (if `ufw` is enabled):
-
-```bash
-sudo ufw allow 47800/udp
-sudo ufw allow 47801/tcp
-```
+Then in AmphiX Forge: **Robots → Add broker**. The scan lists robots on the LAN with the broker
+they use; pick one (or type the broker address), enter the `forge` credentials, and the
+broker's robots appear in the list. **Connect** starts a robot's telemetry stream.
 
 ## What the app sees
 
@@ -54,7 +90,7 @@ sudo ufw allow 47801/tcp
 | Temperature | `temperature_topic` (`sensor_msgs/Temperature`), else the hottest `/sys/class/thermal` zone ("CPU temp") |
 | Mode | `mode_topic` (`std_msgs/String`: `idle` / `running` / `homing` / `estop`) while it publishes at least every 3 s; otherwise tracked by the bridge from the commands it forwarded |
 
-Values older than 2 s (joints) or 10 s (battery) are sent as "no data".
+Values older than 2 s (joints), 6 s (temperature) or 10 s (battery) are sent as "no data".
 
 ## What the app sends
 
@@ -62,34 +98,32 @@ Each button press is published as `std_msgs/String` on `command_topic`
 (`/amphix_forge/command`): `home`, `run`, `stop` or `estop`. In addition `estop_topic`
 (`/amphix_forge/estop`, `std_msgs/Bool`, transient local) goes `true` on `estop` and back to
 `false` on `home`. The bridge enforces the same rule as the app's simulator: `run` is refused
-while the e-stop is latched.
+while the e-stop is latched. An `ok` reply means the command was published on ROS, not that the
+robot carried it out.
 
 The bridge does **not** drive the actuators itself. Subscribe to these topics in the control
-stack (e.g. `asr_sdm_control_manager`) to act on them, and publish `/amphix_forge/mode` so
-the app shows the real state.
+stack (e.g. `asr_sdm_control_manager`) to act on them, and publish `/amphix_forge/mode` so the
+app shows the real state.
 
 ## Parameters
 
-See [`config/amphix_forge_bridge.yaml`](config/amphix_forge_bridge.yaml). Notable ones:
+See [`config/amphix_forge_bridge.yaml`](config/amphix_forge_bridge.yaml).
 
-| Parameter | Default | |
-| --- | --- | --- |
-| `robot_id`, `robot_name` | hostname | Shown in the app; the id must be unique per robot |
-| `port` / `discovery_port` | `47801` / `47800` | Both far from the DDS port range |
-| `auth_token` | `""` | Shared secret; also `AMPHIX_FORGE_TOKEN` env or the `auth_token:=` launch argument |
-| `telemetry_rate` | `20.0` | Hz, per connected app |
+## Code and tests
 
-> **Security.** Without a token, anyone on the network can connect and publish the commands
-> above. The link is not encrypted; use it on a trusted LAN.
+C++17. Besides `rclcpp`, `std_msgs` and `sensor_msgs` it uses libmosquitto (MQTT client, its
+own network thread with automatic reconnects), JsonCpp and TinyXML2 (URDF).
 
-## Protocol
-
-Documented at the top of
-[`include/amphix_forge_bridge/protocol.hpp`](include/amphix_forge_bridge/protocol.hpp).
+| Source | Contents |
+| --- | --- |
+| `include/amphix_forge_bridge/protocol.hpp` | Topic layout, messages, URDF parsing, unit conversion, mode rules |
+| `include/amphix_forge_bridge/mqtt_link.hpp` | libmosquitto wrapper: last will, reconnects, thread-safe publish |
+| `include/amphix_forge_bridge/discovery.hpp` | UDP discovery responder |
+| `src/bridge_node.cpp` | The ROS 2 node |
 
 ```bash
 colcon test --packages-select amphix_forge_bridge && colcon test-result --verbose
 ```
 
-`test_protocol` and `test_server` (gtest) run without a ROS graph; the server test binds
-ephemeral ports on 127.0.0.1.
+`test_protocol` and `test_discovery` need nothing else; `test_mqtt_link` starts a private
+mosquitto on a free port (skipped when mosquitto is not installed).

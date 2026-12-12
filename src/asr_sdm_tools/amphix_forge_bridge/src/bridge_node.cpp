@@ -1,21 +1,23 @@
-/// ROS 2 node: gathers robot state for AmphiX Forge and forwards its commands.
+/// ROS 2 node: publishes robot state for AmphiX Forge to an MQTT broker and forwards its commands.
 ///
-/// Subscribes
+/// Subscribes (ROS)
 ///   joint_state_topic        sensor_msgs/JointState      joint positions
 ///   robot_description_topic  std_msgs/String (latched)   joint types and limits
 ///   battery_topic            sensor_msgs/BatteryState    battery percentage
 ///   temperature_topic        sensor_msgs/Temperature     temperature (else CPU thermal zones)
 ///   mode_topic               std_msgs/String             robot-reported mode, overrides tracking
-/// Publishes
+/// Publishes (ROS)
 ///   command_topic            std_msgs/String             "home" | "run" | "stop" | "estop"
 ///   estop_topic              std_msgs/Bool (latched)     true while the e-stop is latched
+///
+/// MQTT layout: see include/amphix_forge_bridge/protocol.hpp.
 
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -23,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -35,8 +38,9 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 
+#include "amphix_forge_bridge/discovery.hpp"
+#include "amphix_forge_bridge/mqtt_link.hpp"
 #include "amphix_forge_bridge/protocol.hpp"
-#include "amphix_forge_bridge/server.hpp"
 
 namespace amphix_forge_bridge
 {
@@ -54,6 +58,7 @@ constexpr auto kJointsStale = 2s;
 constexpr auto kBatteryStale = 10s;
 constexpr auto kCpuTemperaturePeriod = 2s;
 constexpr auto kTemperatureStale = 6s;
+constexpr auto kHousekeepingPeriod = 1s;
 
 std::string hostName()
 {
@@ -72,23 +77,39 @@ bool fresh(SteadyClock::time_point at, SteadyClock::duration max_age)
   return at != SteadyClock::time_point{} && SteadyClock::now() - at < max_age;
 }
 
+std::int64_t nowMs()
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+           std::chrono::system_clock::now().time_since_epoch())
+    .count();
+}
+
 }  // namespace
 
-class AmphixForgeBridge : public rclcpp::Node, public BridgeBackend
+class AmphixForgeBridge : public rclcpp::Node
 {
 public:
   AmphixForgeBridge() : rclcpp::Node("amphix_forge_bridge")
   {
     const std::string host = hostName();
-    info_.robot_id = declare_parameter<std::string>("robot_id", "");
-    if (info_.robot_id.empty()) {
-      info_.robot_id = host;
+    std::string robot_id = declare_parameter<std::string>("robot_id", "");
+    info_.robot_id = sanitizeTopicLevel(robot_id.empty() ? host : robot_id);
+    if (!robot_id.empty() && info_.robot_id != robot_id) {
+      RCLCPP_WARN(get_logger(), "robot_id \"%s\" used as \"%s\" (allowed: A-Z a-z 0-9 . _ -)",
+                  robot_id.c_str(), info_.robot_id.c_str());
     }
     info_.name = declare_parameter<std::string>("robot_name", "");
     if (info_.name.empty()) {
       info_.name = "ASR-SDM (" + host + ")";
     }
     info_.model = declare_parameter<std::string>("robot_model", "ASR-SDM");
+    info_.host = host;
+    info_.ros_distro = envOr("ROS_DISTRO", "");
+    try {
+      info_.domain_id = std::stoi(envOr("ROS_DOMAIN_ID", "0"));
+    } catch (const std::exception &) {
+      info_.domain_id = 0;
+    }
     for (auto & name : declare_parameter<std::vector<std::string>>(
            "joint_names", std::vector<std::string>{})) {
       if (!name.empty()) {
@@ -106,22 +127,56 @@ public:
       declare_parameter<std::string>("command_topic", "/amphix_forge/command");
     const auto estop_topic = declare_parameter<std::string>("estop_topic", "/amphix_forge/estop");
 
-    ServerConfig config;
-    config.bind_address = declare_parameter<std::string>("bind_address", "0.0.0.0");
-    config.port = static_cast<int>(declare_parameter<int64_t>("port", kDefaultPort));
-    config.discovery_enabled = declare_parameter<bool>("discovery_enabled", true);
-    config.discovery_port =
-      static_cast<int>(declare_parameter<int64_t>("discovery_port", kDiscoveryPort));
-    config.auth_token = declare_parameter<std::string>("auth_token", "");
-    if (config.auth_token.empty()) {
-      config.auth_token = envOr("AMPHIX_FORGE_TOKEN", "");
+    // MQTT
+    const auto broker_url = declare_parameter<std::string>("broker_url", "mqtt://localhost:1883");
+    const auto broker = parseBrokerUrl(broker_url);
+    if (!broker) {
+      throw std::invalid_argument(
+        "broker_url \"" + broker_url + "\" is not an mqtt:// or mqtts:// address");
     }
-    config.telemetry_rate = declare_parameter<double>("telemetry_rate", 20.0);
-    info_.rate_hz = config.telemetry_rate;
+    std::string prefix = declare_parameter<std::string>("topic_prefix", kDefaultTopicPrefix);
+    if (!isValidPrefix(prefix)) {
+      throw std::invalid_argument("topic_prefix \"" + prefix + "\" is not a valid topic prefix");
+    }
+    topics_ = robotTopics(prefix, info_.robot_id);
+    on_demand_ = declare_parameter<bool>("telemetry_on_demand", true);
+    const double rate = std::clamp(declare_parameter<double>("telemetry_rate", 20.0), 0.5, 100.0);
+    info_.rate_hz = rate;
     info_.temperature_label = temperature_topic.empty() ? "CPU temp" : "Temp";
-    auth_ = !config.auth_token.empty();
+
+    MqttConfig mqtt;
+    mqtt.host = broker->host;
+    mqtt.port = broker->port;
+    mqtt.tls = broker->tls;
+    mqtt.ca_file = declare_parameter<std::string>("broker_ca_file", "");
+    mqtt.username = declare_parameter<std::string>("broker_username", "");
+    mqtt.password = declare_parameter<std::string>("broker_password", "");
+    if (mqtt.password.empty()) {
+      mqtt.password = envOr("AMPHIX_FORGE_MQTT_PASSWORD", "");
+    }
+    mqtt.client_id = "amphix-bridge-" + info_.robot_id;
+    mqtt.will_topic = topics_.status;
+    mqtt.will_payload = encode(statusMessage(false, 0));
+
+    // LAN discovery: tell the app which broker to use.
+    const bool discovery = declare_parameter<bool>("discovery_enabled", true);
+    const int discovery_port =
+      static_cast<int>(declare_parameter<int64_t>("discovery_port", kDiscoveryPort));
+    announce_.robot_id = info_.robot_id;
+    announce_.name = info_.name;
+    announce_.model = info_.model;
+    announce_.host = host;
+    announce_.ros_distro = info_.ros_distro;
+    announce_.domain_id = info_.domain_id;
+    announce_.topic_prefix = prefix;
+    announce_.broker_port = broker->port;
+    announce_.broker_url = declare_parameter<std::string>("announce_broker_url", "");
+    if (announce_.broker_url.empty() && !isLocalHost(broker->host)) {
+      announce_.broker_url = formatBrokerUrl(*broker);
+    }
     joint_names_ = whitelist_;
 
+    // ROS interfaces
     const auto latched = rclcpp::QoS(1).reliable().transient_local();
     pub_command_ = create_publisher<std_msgs::msg::String>(command_topic, 10);
     pub_estop_ = create_publisher<std_msgs::msg::Bool>(estop_topic, latched);
@@ -164,68 +219,194 @@ public:
         mode_topic, 10, [this](std_msgs::msg::String::ConstSharedPtr msg) { onMode(msg->data); });
     }
 
-    server_ = std::make_unique<BridgeServer>(
-      *this, config, [logger = get_logger()](LogLevel level, const std::string & text) {
-        switch (level) {
-          case LogLevel::Debug:
-            RCLCPP_DEBUG(logger, "%s", text.c_str());
-            break;
-          case LogLevel::Info:
-            RCLCPP_INFO(logger, "%s", text.c_str());
-            break;
-          case LogLevel::Warn:
-            RCLCPP_WARN(logger, "%s", text.c_str());
-            break;
-        }
-      });
-    server_->start();
+    auto log = [logger = get_logger()](LogLevel level, const std::string & text) {
+      switch (level) {
+        case LogLevel::Debug:
+          RCLCPP_DEBUG(logger, "%s", text.c_str());
+          break;
+        case LogLevel::Info:
+          RCLCPP_INFO(logger, "%s", text.c_str());
+          break;
+        case LogLevel::Warn:
+          RCLCPP_WARN(logger, "%s", text.c_str());
+          break;
+      }
+    };
+
+    link_ = std::make_unique<MqttLink>(
+      mqtt, [this](bool connected, const std::string &) { onBroker(connected); },
+      [this](const std::string & topic, const std::string & payload, bool retained) {
+        onMqttMessage(topic, payload, retained);
+      },
+      log);
+    link_->start();
+
+    if (discovery) {
+      discovery_ = std::make_unique<DiscoveryResponder>(
+        discovery_port, [this] { return announce(announce_); }, log);
+      try {
+        discovery_->start();
+      } catch (const std::exception & err) {
+        // Not fatal: the robot is still reachable through its broker.
+        RCLCPP_WARN(get_logger(), "LAN discovery disabled: %s", err.what());
+        discovery_.reset();
+      }
+    }
+
+    timer_telemetry_ = create_wall_timer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(1.0 / rate)),
+      [this] { publishTelemetry(); });
+    timer_housekeeping_ = create_wall_timer(kHousekeepingPeriod, [this] { housekeeping(); });
+
     RCLCPP_INFO(
-      get_logger(), "\"%s\" (id %s): joints from %s, commands on %s", info_.name.c_str(),
-      info_.robot_id.c_str(), joint_state_topic.c_str(), command_topic.c_str());
+      get_logger(),
+      "\"%s\": broker %s, topics %s/robots/%s/..., joints from %s, commands on %s%s",
+      info_.name.c_str(), formatBrokerUrl(*broker).c_str(), prefix.c_str(),
+      info_.robot_id.c_str(), joint_state_topic.c_str(), command_topic.c_str(),
+      on_demand_ ? ", telemetry on demand" : "");
   }
 
   ~AmphixForgeBridge() override
   {
-    // The network thread calls back into this node: stop it before members go away.
-    if (server_) {
-      server_->stop();
+    // Network threads call back into this node: stop them before members go away.
+    if (discovery_) {
+      discovery_->stop();
+    }
+    if (link_) {
+      link_->stop(topics_.status, encode(statusMessage(false, nowMs())));
     }
   }
 
-  // ------------------------------------------------------------ BridgeBackend (network thread)
+private:
+  // ------------------------------------------------------------ MQTT (network thread)
 
-  std::pair<std::uint64_t, Json::Value> descriptor() override
+  void onBroker(bool connected)
   {
-    std::lock_guard lock(mutex_);
-    return {version_, amphix_forge_bridge::descriptor(info_, joint_names_, urdf_)};
+    if (!connected) {
+      return;
+    }
+    // Clean session: subscribe and announce again after every (re)connect.
+    link_->subscribe(topics_.command, 1);
+    link_->subscribe(topics_.watch, 0);
+    publishInfo();
+    link_->publish(topics_.status, encode(statusMessage(true, nowMs())), 1, true);
+    publishState(true);
   }
 
-  Json::Value telemetry() override
+  void onMqttMessage(const std::string & topic, const std::string & payload, bool retained)
   {
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
+    if (topic == topics_.watch) {
+      std::lock_guard lock(mutex_);
+      watched_until_ = SteadyClock::now() + kWatchTimeout;
+      return;
+    }
+    if (topic != topics_.command) {
+      return;
+    }
+    if (retained) {
+      // A retained command would replay on every reconnect: never act on it.
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
+                           "ignoring a retained message on %s; clear it with an empty retained "
+                           "publish",
+                           topics_.command.c_str());
+      return;
+    }
+    const auto request = parseCommand(payload, topics_);
+    if (!request) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "ignoring malformed command");
+      return;
+    }
+    const auto [ok, message] = runCommand(request->type);
+    Json::Value reply(Json::objectValue);
+    reply["id"] = request->id;
+    reply["ok"] = ok;
+    if (!message.empty()) {
+      reply["message"] = message;
+    }
+    link_->publish(request->reply_to, encode(reply), 1, false);
+  }
+
+  // ------------------------------------------------------------ timers (executor)
+
+  void publishTelemetry()
+  {
+    if (!link_->connected()) {
+      return;
+    }
     Json::Value frame(Json::objectValue);
-    frame["t"] = static_cast<Json::Int64>(now_ms);
-    std::lock_guard lock(mutex_);
-    const bool joints_fresh = fresh(positions_at_, kJointsStale);
-    Json::Value joints(Json::arrayValue);
-    for (const auto & name : joint_names_) {
-      const auto it = positions_.find(name);
-      joints.append(
-        joints_fresh && it != positions_.end()
-          ? nullable(toDisplay(it->second, urdf_.find(name)))
-          : Json::Value(Json::nullValue));
+    frame["t"] = static_cast<Json::Int64>(nowMs());
+    {
+      std::lock_guard lock(mutex_);
+      if (on_demand_ && SteadyClock::now() >= watched_until_) {
+        return;
+      }
+      const bool joints_fresh = fresh(positions_at_, kJointsStale);
+      Json::Value joints(Json::arrayValue);
+      for (const auto & name : joint_names_) {
+        const auto it = positions_.find(name);
+        joints.append(
+          joints_fresh && it != positions_.end()
+            ? nullable(toDisplay(it->second, urdf_.find(name)))
+            : Json::Value(Json::nullValue));
+      }
+      const auto state = snapshot();
+      frame["joints"] = joints;
+      frame["battery"] = nullable(state.battery);
+      frame["temperature"] = nullable(state.temperature);
+      frame["mode"] = state.mode;
     }
-    frame["joints"] = joints;
-    frame["battery"] = nullable(fresh(battery_at_, kBatteryStale) ? battery_ : std::nullopt);
-    frame["temperature"] =
-      nullable(fresh(temperature_at_, kTemperatureStale) ? temperature_ : std::nullopt);
-    frame["mode"] = currentMode();
-    return frame;
+    link_->publish(topics_.telemetry, encode(frame), 0, false);
   }
 
-  std::pair<bool, std::string> command(const std::string & command) override
+  void housekeeping()
+  {
+    if (!link_->connected()) {
+      return;
+    }
+    bool info_changed = false;
+    {
+      std::lock_guard lock(mutex_);
+      info_changed = version_ != published_version_;
+    }
+    if (info_changed) {
+      publishInfo();
+    }
+    publishState(false);
+  }
+
+  void publishInfo()
+  {
+    std::string payload;
+    {
+      std::lock_guard lock(mutex_);
+      payload = encode(descriptor(info_, joint_names_, urdf_));
+      published_version_ = version_;
+    }
+    link_->publish(topics_.info, payload, 1, true);
+  }
+
+  /// Retained last-known state: on change, and at least every kStatePeriod.
+  void publishState(bool force)
+  {
+    std::string payload;
+    {
+      std::lock_guard lock(mutex_);
+      const auto state = snapshot();
+      const auto now = SteadyClock::now();
+      if (!force && !stateChanged(published_state_, state) &&
+          now - published_state_at_ < kStatePeriod) {
+        return;
+      }
+      published_state_ = state;
+      published_state_at_ = now;
+      payload = encode(stateMessage(state, nowMs()));
+    }
+    link_->publish(topics_.state, payload, 1, true);
+  }
+
+  // ------------------------------------------------------------ commands
+
+  std::pair<bool, std::string> runCommand(const std::string & command)
   {
     {
       std::lock_guard lock(mutex_);
@@ -242,31 +423,10 @@ public:
       pub_estop_->publish(std_msgs::msg::Bool().set__data(false));
     }
     RCLCPP_INFO(get_logger(), "command from AmphiX Forge: %s", command.c_str());
+    publishState(true);
     return {true, {}};
   }
 
-  Json::Value announce(int port) override
-  {
-    AnnounceInfo a;
-    {
-      std::lock_guard lock(mutex_);
-      a.robot_id = info_.robot_id;
-      a.name = info_.name;
-      a.model = info_.model;
-    }
-    a.host = hostName();
-    a.port = port;
-    a.ros_distro = envOr("ROS_DISTRO", "");
-    try {
-      a.domain_id = std::stoi(envOr("ROS_DOMAIN_ID", "0"));
-    } catch (const std::exception &) {
-      a.domain_id = 0;
-    }
-    a.auth = auth_;
-    return amphix_forge_bridge::announce(a);
-  }
-
-private:
   // ------------------------------------------------------------ ROS callbacks
 
   void onJointState(const sensor_msgs::msg::JointState & msg)
@@ -327,7 +487,8 @@ private:
     temperature_at_ = SteadyClock::now();
   }
 
-  /// Recompute the joint list (caller holds the lock).
+  // ------------------------------------------------------------ helpers (caller holds the lock)
+
   void refreshJoints()
   {
     auto names = selectJoints(whitelist_, state_names_, urdf_);
@@ -337,14 +498,24 @@ private:
     }
   }
 
-  /// Robot-reported mode while fresh, else the bridge's own tracking (caller holds the lock).
   std::string currentMode() const
   {
     return !robot_mode_.empty() && fresh(robot_mode_at_, kModeStale) ? robot_mode_ : mode_;
   }
 
+  StateSnapshot snapshot() const
+  {
+    StateSnapshot s;
+    s.mode = currentMode();
+    s.battery = fresh(battery_at_, kBatteryStale) ? battery_ : std::nullopt;
+    s.temperature = fresh(temperature_at_, kTemperatureStale) ? temperature_ : std::nullopt;
+    return s;
+  }
+
   DescriptorInfo info_;
-  bool auth_ = false;
+  AnnounceInfo announce_;
+  Topics topics_;
+  bool on_demand_ = true;
   std::vector<std::string> whitelist_;
 
   std::mutex mutex_;
@@ -352,6 +523,7 @@ private:
   std::vector<std::string> state_names_;
   std::vector<std::string> joint_names_;
   std::uint64_t version_ = 0;
+  std::uint64_t published_version_ = 0;
   std::unordered_map<std::string, double> positions_;
   SteadyClock::time_point positions_at_{};
   std::optional<double> battery_;
@@ -361,6 +533,9 @@ private:
   std::string robot_mode_;
   SteadyClock::time_point robot_mode_at_{};
   std::string mode_ = "idle";
+  SteadyClock::time_point watched_until_{};
+  StateSnapshot published_state_;
+  SteadyClock::time_point published_state_at_{};
 
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_command_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_estop_;
@@ -370,7 +545,10 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::Temperature>::SharedPtr sub_temperature_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_mode_;
   rclcpp::TimerBase::SharedPtr timer_cpu_;
-  std::unique_ptr<BridgeServer> server_;
+  rclcpp::TimerBase::SharedPtr timer_telemetry_;
+  rclcpp::TimerBase::SharedPtr timer_housekeeping_;
+  std::unique_ptr<MqttLink> link_;
+  std::unique_ptr<DiscoveryResponder> discovery_;
 };
 
 }  // namespace amphix_forge_bridge
@@ -382,7 +560,6 @@ int main(int argc, char ** argv)
   try {
     rclcpp::spin(std::make_shared<amphix_forge_bridge::AmphixForgeBridge>());
   } catch (const std::exception & err) {
-    // Usually "address already in use": another bridge is running.
     std::cerr << "amphix_forge_bridge: " << err.what() << std::endl;
     status = 1;
   }
